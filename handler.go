@@ -24,9 +24,10 @@ const reqInfoKey ctxKey = 0
 // reqInfo travels with a forwarded request so responses can teach Auth which
 // tokens are valid.
 type reqInfo struct {
-	secret  string
-	kind    credKind
-	capture bool // /auth/connect: record the issued session token
+	secret    string
+	kind      credKind
+	capture   bool // /auth/connect: record the issued session token
+	cacheInfo bool // /api/info: remember the response for heartbeats while asleep
 }
 
 // Origins opencode's own CORS policy accepts (web app + Tauri desktop/mobile).
@@ -206,6 +207,37 @@ func isEventStream(r *http.Request) bool {
 		(r.URL.Path == "/api/event" || strings.Contains(r.Header.Get("Accept"), "text/event-stream"))
 }
 
+// isHeartbeat matches the health check clients poll periodically (the web UI
+// calls GET /api/info every minute). It must neither keep the sprite awake nor
+// wake it.
+func isHeartbeat(r *http.Request) bool {
+	return (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == "/api/info"
+}
+
+// serveHeartbeat answers health polls from the last /api/info response while
+// the sprite sleeps, and forwards them without counting as activity while it
+// is awake.
+func (h *handler) serveHeartbeat(w http.ResponseWriter, r *http.Request, info *reqInfo) {
+	g := h.g
+	if _, awake := g.Awake(); !awake && (info.kind == credPassword || info.kind == credToken) {
+		if body, ct, ok := g.cachedInfo(); ok {
+			h.cors(w, r)
+			w.Header().Set("Content-Type", ct)
+			w.Header().Set("Cache-Control", "no-store")
+			if r.Method == http.MethodGet {
+				w.Write(body)
+			}
+			return
+		}
+	}
+	if _, err := g.EnsureAwake(r.Context()); err != nil {
+		h.wakeFailed(w, r, err)
+		return
+	}
+	info.cacheInfo = r.Method == http.MethodGet
+	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), reqInfoKey, info)))
+}
+
 func (h *handler) forward(w http.ResponseWriter, r *http.Request, info *reqInfo) {
 	g := h.g
 	// Drop CORS headers we set for local responses; opencode sets its own.
@@ -214,6 +246,10 @@ func (h *handler) forward(w http.ResponseWriter, r *http.Request, info *reqInfo)
 
 	if isEventStream(r) {
 		h.serveEvents(w, r, info)
+		return
+	}
+	if isHeartbeat(r) {
+		h.serveHeartbeat(w, r, info)
 		return
 	}
 
@@ -257,6 +293,14 @@ func (h *handler) learn(req *http.Request, resp *http.Response) {
 	}
 	if info.kind == credUnverified || info.kind == credToken {
 		h.g.auth.Learn(info.secret, resp.StatusCode != http.StatusUnauthorized)
+	}
+	if info.cacheInfo && resp.StatusCode == http.StatusOK && resp.Body != nil {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		if err == nil {
+			h.g.setCachedInfo(body, resp.Header.Get("Content-Type"))
+		}
 	}
 	if !info.capture || resp.StatusCode >= 400 {
 		return
@@ -358,6 +402,7 @@ func (h *handler) serveEvents(w http.ResponseWriter, r *http.Request, info *reqI
 	var sig *wakeSignal
 	headersSent := false // response headers written to the client
 	connected := false   // client already received opencode's server.connected
+	quickDrops := 0      // consecutive upstream streams that ended within seconds
 	for {
 		resp, cancel, err := h.openUpstreamEvents(r, actx, info)
 		if sig != nil {
@@ -395,6 +440,7 @@ func (h *handler) serveEvents(w http.ResponseWriter, r *http.Request, info *reqI
 				flusher.Flush()
 				headersSent = true
 			}
+			started := time.Now()
 			err = pipeEvents(w, flusher, resp.Body, connected)
 			resp.Body.Close()
 			cancel()
@@ -403,10 +449,26 @@ func (h *handler) serveEvents(w http.ResponseWriter, r *http.Request, info *reqI
 				return
 			}
 			if actx.Err() == nil {
-				// Upstream dropped while awake (opencode restarted?). Close so
-				// the client reconnects and resyncs its state.
-				g.log.Info("event stream: upstream ended while awake", "err", err)
-				return
+				// Upstream dropped while awake. Long-lived tunnels get cut
+				// periodically (~5 min), so reconnect transparently. Only if
+				// it keeps failing quickly (opencode restarting?) close the
+				// client stream so it reconnects and resyncs its state.
+				if time.Since(started) < 10*time.Second {
+					quickDrops++
+				} else {
+					quickDrops = 0
+				}
+				if quickDrops >= 3 {
+					g.log.Info("event stream: upstream keeps ending, closing client stream", "err", err)
+					return
+				}
+				g.log.Debug("event stream: upstream ended while awake, reconnecting", "err", err, "lasted", time.Since(started).Round(time.Second))
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(300 * time.Millisecond):
+				}
+				continue
 			}
 		}
 

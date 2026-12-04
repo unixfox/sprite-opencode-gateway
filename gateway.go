@@ -65,6 +65,25 @@ type Gateway struct {
 	busy         bool
 	parked       map[*parkedStream]struct{}
 	setupMu      sync.Mutex
+
+	infoMu   sync.Mutex
+	infoBody []byte // last /api/info response, served to heartbeats while asleep
+	infoType string
+}
+
+func (g *Gateway) setCachedInfo(body []byte, contentType string) {
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	g.infoMu.Lock()
+	g.infoBody, g.infoType = body, contentType
+	g.infoMu.Unlock()
+}
+
+func (g *Gateway) cachedInfo() ([]byte, string, bool) {
+	g.infoMu.Lock()
+	defer g.infoMu.Unlock()
+	return g.infoBody, g.infoType, len(g.infoBody) > 0
 }
 
 func NewGateway(cfg *Config, log *slog.Logger) *Gateway {
@@ -278,7 +297,10 @@ func (g *Gateway) health(ctx context.Context) error {
 		return err
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode == http.StatusOK && len(body) > 0 {
+		g.setCachedInfo(body, resp.Header.Get("Content-Type"))
+	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return errors.New("opencode rejected the gateway password (service config out of date?)")
 	}
@@ -299,6 +321,7 @@ func (g *Gateway) keeper(actx context.Context) {
 			return
 		}
 		req.Header.Set("Accept", "text/event-stream")
+		started := time.Now()
 		resp, err := g.transport.RoundTrip(req)
 		if err == nil {
 			io.Copy(io.Discard, resp.Body)
@@ -307,7 +330,12 @@ func (g *Gateway) keeper(actx context.Context) {
 		if actx.Err() != nil {
 			return
 		}
-		g.log.Warn("keeper stream ended, reconnecting", "err", err)
+		// Long-lived tunnels are cut periodically (~5 min); that's expected.
+		if time.Since(started) > time.Minute {
+			g.log.Debug("keeper stream ended, reconnecting", "err", err, "lasted", time.Since(started).Round(time.Second))
+		} else {
+			g.log.Warn("keeper stream ended quickly, reconnecting", "err", err)
+		}
 		select {
 		case <-actx.Done():
 			return

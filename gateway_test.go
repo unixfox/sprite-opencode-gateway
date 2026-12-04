@@ -274,3 +274,42 @@ func TestPairingFlow(t *testing.T) {
 		t.Fatalf("token not learned: %d", good)
 	}
 }
+
+func TestHeartbeatDoesNotKeepAwakeOrWake(t *testing.T) {
+	var busy atomic.Bool
+	up := fakeOpencode(t, "pw", &busy)
+	defer up.Close()
+	g, srv := newTestGateway(t, up.URL)
+	auth := func(r *http.Request) { r.SetBasicAuth("opencode", "pw") }
+
+	// First poll wakes (nothing cached yet) and seeds the cache.
+	if r := get(t, srv.URL+"/api/info", auth); r.StatusCode != 200 {
+		t.Fatalf("info: %d", r.StatusCode)
+	}
+	// Polling every 100ms must not prevent sleeping after IdleTimeout (300ms).
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		get(t, srv.URL+"/api/info", auth)
+		if _, awake := g.Awake(); !awake {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("heartbeats kept the sprite awake")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	// While asleep, heartbeats are answered from cache without waking.
+	for range 5 {
+		r := get(t, srv.URL+"/api/info", auth)
+		if r.StatusCode != 200 {
+			t.Fatalf("cached info: %d", r.StatusCode)
+		}
+	}
+	if _, awake := g.Awake(); awake {
+		t.Fatal("heartbeat woke the sprite")
+	}
+	// Unauthenticated heartbeats are still rejected.
+	if r := get(t, srv.URL+"/api/info", nil); r.StatusCode != 401 {
+		t.Fatalf("anonymous info: %d", r.StatusCode)
+	}
+}
