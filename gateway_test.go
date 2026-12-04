@@ -87,6 +87,17 @@ func TestExtractSecret(t *testing.T) {
 	if got := extractSecret(r); got != "tok" {
 		t.Errorf("cookie: %q", got)
 	}
+	// Behind https on the default port the cookie has no port suffix.
+	r = httptest.NewRequest("GET", "/", nil)
+	r.AddCookie(&http.Cookie{Name: "opencode_session", Value: "tok2"})
+	if got := extractSecret(r); got != "tok2" {
+		t.Errorf("default-port cookie: %q", got)
+	}
+	r = httptest.NewRequest("GET", "/", nil)
+	r.AddCookie(&http.Cookie{Name: "opencode_sessionX", Value: "nope"})
+	if got := extractSecret(r); got != "" {
+		t.Errorf("unrelated cookie accepted: %q", got)
+	}
 }
 
 type flushRecorder struct{ bytes.Buffer }

@@ -32,7 +32,13 @@ var tokenRe = regexp.MustCompile(`^([0-9]{9,11})\.[A-Za-z0-9_-]{32,64}$`)
 // Pairing codes are short base64url strings.
 var codeRe = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)
 
-const sessionCookiePrefix = "opencode_session_"
+// opencode names its session cookie "opencode_session" on default ports and
+// "opencode_session_<port>" otherwise.
+const sessionCookieName = "opencode_session"
+
+func isSessionCookie(name string) bool {
+	return name == sessionCookieName || strings.HasPrefix(name, sessionCookieName+"_")
+}
 
 // Auth decides, without contacting the sprite, whether a request is plausibly
 // a legitimate opencode client. It learns which session tokens are valid by
@@ -71,7 +77,7 @@ func extractSecret(r *http.Request) string {
 		}
 	}
 	for _, c := range r.Cookies() {
-		if strings.HasPrefix(c.Name, sessionCookiePrefix) && c.Value != "" {
+		if isSessionCookie(c.Name) && c.Value != "" {
 			return c.Value
 		}
 	}

@@ -263,7 +263,7 @@ func (h *handler) learn(req *http.Request, resp *http.Response) {
 	}
 	// Redeemed pairing code: browsers get a cookie, apps get {"token": ...}.
 	for _, c := range resp.Cookies() {
-		if strings.HasPrefix(c.Name, sessionCookiePrefix) {
+		if isSessionCookie(c.Name) {
 			h.g.auth.Learn(c.Value, true)
 		}
 	}
